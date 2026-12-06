@@ -166,7 +166,15 @@ cmd_set_upstream() {
   load_cfg
   local url="${1:-}"
   [ -n "$url" ] || { echo "Usage: tg-proxy set-upstream <HTTPS_URL>" >&2; exit 1; }
-  exec bash -c "curl -fsSL https://raw.githubusercontent.com/se00o/telegram-proxy-mcp/main/install.sh | bash -s -- --mode '$MODE' $([ "$MODE" = "domain" ] && echo "--domain '$DOMAIN'" || echo "--ip '$PUBLIC_IP'") --port '$PORT' --webhook-upstream '$url' --non-interactive"
+  local host_flag="--ip $PUBLIC_IP"
+  [ "$MODE" = "domain" ] && host_flag="--domain $DOMAIN"
+  if [ -x /usr/local/share/tg-proxy/install.sh ]; then
+    # shellcheck disable=SC2086
+    exec bash /usr/local/share/tg-proxy/install.sh --mode "$MODE" $host_flag --port "$PORT" --webhook-upstream "$url" --non-interactive
+  else
+    # shellcheck disable=SC2086
+    exec bash -c "curl -fsSL https://raw.githubusercontent.com/se00o/telegram-proxy-mcp/main/install.sh | bash -s -- --mode '$MODE' $host_flag --port '$PORT' --webhook-upstream '$url' --non-interactive"
+  fi
 }
 
 read_token_safe() {
@@ -223,7 +231,7 @@ cmd_webhook_delete() {
 cmd_uninstall() {
   load_cfg
   rm -f "$NGINX_CONF" "$SYSTEMD_DROPIN_FILE"
-  rm -rf /etc/tg-proxy /var/www/tg-proxy-acme "$SSL_DIR"
+  rm -rf /etc/tg-proxy /var/www/tg-proxy-acme "$SSL_DIR" /usr/local/share/tg-proxy
   systemctl daemon-reload
   if nginx -t >/dev/null 2>&1; then
     systemctl reload nginx >/dev/null 2>&1 || true

@@ -17,6 +17,8 @@ NGINX_CONF="/etc/nginx/conf.d/tg-proxy.conf"
 SYSTEMD_DROPIN_DIR="/etc/systemd/system/nginx.service.d"
 SYSTEMD_DROPIN_FILE="$SYSTEMD_DROPIN_DIR/tg-proxy-restart.conf"
 CLI_TARGET="/usr/local/bin/tg-proxy"
+LOCAL_SHARE_DIR="/usr/local/share/tg-proxy"
+LOCAL_INSTALLER="$LOCAL_SHARE_DIR/install.sh"
 
 MODE=""
 PUBLIC_IP=""
@@ -27,6 +29,7 @@ ACME_MODE="webroot"
 ACME_EMAIL=""
 NON_INTERACTIVE=0
 JSON_OUTPUT=0
+FORCE_REISSUE=0
 
 log()  { if [ "$JSON_OUTPUT" -eq 0 ]; then echo "[tg-proxy] $*"; fi; }
 ok()   { if [ "$JSON_OUTPUT" -eq 0 ]; then echo "  [ OK ] $*"; fi; }
@@ -52,6 +55,7 @@ Options:
   --webhook-upstream <URL>    Optional incoming /webhook target URL (e.g. https://app.example.com/api/webhooks/telegram)
   --acme-mode <webroot|standalone>  ACME challenge method in domain mode (default: webroot)
   --email <EMAIL>             Optional email for Let's Encrypt / acme.sh account
+  --force-reissue             Force regenerating TLS certificate even if a valid one exists
   --non-interactive           Fail instead of prompting on missing required options
   --json                      Print machine-readable JSON result on stdout
   -h, --help                  Show this help
@@ -67,6 +71,7 @@ while [ "$#" -gt 0 ]; do
     --webhook-upstream) WEBHOOK_UPSTREAM="${2:-}"; shift 2 ;;
     --acme-mode) ACME_MODE="${2:-}"; shift 2 ;;
     --email) ACME_EMAIL="${2:-}"; shift 2 ;;
+    --force-reissue) FORCE_REISSUE=1; shift ;;
     --non-interactive) NON_INTERACTIVE=1; shift ;;
     --json) JSON_OUTPUT=1; NON_INTERACTIVE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -173,10 +178,18 @@ if [ -n "$WEBHOOK_UPSTREAM" ]; then
   fi
 fi
 
+HAD_NGINX=0
+command -v nginx >/dev/null 2>&1 && HAD_NGINX=1
+
 log "Installing dependencies (nginx, openssl, curl, socat)..."
 if command -v apt-get >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx openssl curl socat ca-certificates >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx openssl curl socat ca-certificates >/dev/null || true
+  if [ "$HAD_NGINX" -eq 0 ] && [ -L /etc/nginx/sites-enabled/default ]; then
+    # Fresh nginx install enables a default :80 site that fails if :80 is busy or shouldn't be exposed in IP mode
+    rm -f /etc/nginx/sites-enabled/default
+    dpkg --configure -a >/dev/null 2>&1 || true
+  fi
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y -q nginx openssl curl socat ca-certificates >/dev/null
 elif command -v yum >/dev/null 2>&1; then
@@ -277,9 +290,17 @@ EOF
   chmod 644 "$SSL_DIR/fullchain.pem"
   ok "Let's Encrypt certificate issued and installed"
 else
-  log "Generating self-signed RSA-2048 TLS cert with CN=$PUBLIC_IP and SAN=IP:$PUBLIC_IP..."
-  OPENSSL_CNF="$(mktemp)"
-  cat > "$OPENSSL_CNF" <<EOF
+  EXISTING_IP_SAN=""
+  if [ -f "$SSL_DIR/fullchain.pem" ] && [ -f "$SSL_DIR/privkey.pem" ] && openssl x509 -checkend 86400 -noout -in "$SSL_DIR/fullchain.pem" >/dev/null 2>&1; then
+    EXISTING_IP_SAN="$(openssl x509 -noout -ext subjectAltName -in "$SSL_DIR/fullchain.pem" 2>/dev/null || true)"
+  fi
+
+  if [ "$FORCE_REISSUE" -eq 0 ] && printf '%s' "$EXISTING_IP_SAN" | grep -q "IP Address:${PUBLIC_IP}"; then
+    ok "Reusing existing valid self-signed IP SAN certificate for $PUBLIC_IP"
+  else
+    log "Generating self-signed RSA-2048 TLS cert with CN=$PUBLIC_IP and SAN=IP:$PUBLIC_IP..."
+    OPENSSL_CNF="$(mktemp)"
+    cat > "$OPENSSL_CNF" <<EOF
 [req]
 default_bits       = 2048
 distinguished_name = req_distinguished_name
@@ -292,21 +313,22 @@ CN = $PUBLIC_IP
 
 [v3_req]
 subjectAltName = @alt_names
-basicConstraints = CA:FALSE
-keyUsage = digitalSignature, keyEncipherment
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign
 extendedKeyUsage = serverAuth
 
 [alt_names]
 IP.1 = $PUBLIC_IP
 EOF
-  openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
-    -keyout "$SSL_DIR/privkey.pem" \
-    -out "$SSL_DIR/fullchain.pem" \
-    -config "$OPENSSL_CNF" >/dev/null 2>&1
-  rm -f "$OPENSSL_CNF"
-  chmod 600 "$SSL_DIR/privkey.pem"
-  chmod 644 "$SSL_DIR/fullchain.pem"
-  ok "Self-signed IP SAN certificate created (valid 10 years)"
+    openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+      -keyout "$SSL_DIR/privkey.pem" \
+      -out "$SSL_DIR/fullchain.pem" \
+      -config "$OPENSSL_CNF" >/dev/null 2>&1
+    rm -f "$OPENSSL_CNF"
+    chmod 600 "$SSL_DIR/privkey.pem"
+    chmod 644 "$SSL_DIR/fullchain.pem"
+    ok "Self-signed IP SAN certificate created (valid 10 years)"
+  fi
 fi
 
 if [ -n "$WEBHOOK_UPSTREAM" ]; then
@@ -398,7 +420,7 @@ $WEBHOOK_BLOCK
 EOF
 chmod 644 "$NGINX_CONF"
 
-nginx -t >/dev/null || die "nginx -t failed; inspect $NGINX_CONF"
+nginx -t >/dev/null 2>&1 || die "nginx -t failed; inspect $NGINX_CONF"
 systemctl enable nginx >/dev/null 2>&1 || true
 systemctl restart nginx
 ok "Nginx configured and started on port $PORT"
@@ -424,8 +446,24 @@ NGINX_CONF=$NGINX_CONF
 EOF
 chmod 600 "$CONFIG_FILE"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/scripts/tg-proxy" ]; then
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -e "${BASH_SOURCE[0]:-}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+fi
+
+mkdir -p "$LOCAL_SHARE_DIR"
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/install.sh" ]; then
+  if [ "$SCRIPT_DIR/install.sh" != "$LOCAL_INSTALLER" ]; then
+    cp "$SCRIPT_DIR/install.sh" "$LOCAL_INSTALLER"
+  fi
+else
+  curl -fsSL "$REPO_RAW_BASE/install.sh" -o "$LOCAL_INSTALLER" 2>/dev/null || true
+fi
+[ -f "$LOCAL_INSTALLER" ] && chmod 755 "$LOCAL_INSTALLER" || true
+
+if [ -n "${TG_PROXY_LOCAL_CLI:-}" ] && [ -f "${TG_PROXY_LOCAL_CLI}" ]; then
+  cp "${TG_PROXY_LOCAL_CLI}" "$CLI_TARGET"
+elif [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/scripts/tg-proxy" ]; then
   cp "$SCRIPT_DIR/scripts/tg-proxy" "$CLI_TARGET"
 else
   curl -fsSL "$REPO_RAW_BASE/scripts/tg-proxy" -o "$CLI_TARGET"
