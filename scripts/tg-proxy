@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# tg-proxy — Management & Diagnostics CLI for telegram-proxy-mcp
+# ==============================================================================
+set -euo pipefail
+
+CONFIG_FILE="/etc/tg-proxy/config.env"
+SYSTEMD_DROPIN_FILE="/etc/systemd/system/nginx.service.d/tg-proxy-restart.conf"
+
+load_cfg() {
+  if [ ! -f "$CONFIG_FILE" ]; then
+    echo "Error: $CONFIG_FILE not found. Run install.sh first." >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+}
+
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e ':a;N;$!ba;s/\n/\\n/g'
+}
+
+cmd_status() {
+  load_cfg
+  local json=0; [ "${1:-}" = "--json" ] && json=1
+  local nginx_state cert_end san
+  nginx_state="$(systemctl is-active nginx 2>/dev/null || echo inactive)"
+  cert_end="$(openssl x509 -enddate -noout -in "$SSL_DIR/fullchain.pem" 2>/dev/null | cut -d= -f2 || echo unknown)"
+  san="$(openssl x509 -noout -ext subjectAltName -in "$SSL_DIR/fullchain.pem" 2>/dev/null | tr '\n' ' ' | sed 's/X509v3 Subject Alternative Name: *//; s/  */ /g' || true)"
+
+  if [ "$json" -eq 1 ]; then
+    printf '{"mode":"%s","host":"%s","port":%s,"endpoint":"%s","webhook_upstream":"%s","nginx":"%s","cert_expires":"%s","cert_san":"%s"}\n' \
+      "$(json_escape "$MODE")" "$(json_escape "$SERVER_HOST")" "$PORT" "$(json_escape "$ENDPOINT")" \
+      "$(json_escape "${WEBHOOK_UPSTREAM:-}")" "$nginx_state" "$(json_escape "$cert_end")" "$(json_escape "$san")"
+  else
+    echo "Mode:             $MODE"
+    echo "Endpoint:         $ENDPOINT"
+    echo "Webhook Upstream: ${WEBHOOK_UPSTREAM:-<disabled>}"
+    echo "Nginx Service:    $nginx_state"
+    echo "Cert Expires:     $cert_end"
+    echo "Cert SAN:         $san"
+  fi
+}
+
+cmd_doctor() {
+  load_cfg
+  local fix=0 json=0
+  for arg in "$@"; do
+    case "$arg" in
+      --fix) fix=1 ;;
+      --json) json=1 ;;
+    esac
+  done
+
+  local problems=0
+  local c_nginx=false c_conf=false c_port=false c_443="free" c_tls=false c_systemd=false c_leaks=true c_health=false c_tg=false
+
+  say_ok()   { [ "$json" -eq 0 ] && echo "  [ OK ] $*" || true; }
+  say_fail() { problems=$((problems+1)); [ "$json" -eq 0 ] && echo "  [FAIL] $*" || true; }
+  say_info() { [ "$json" -eq 0 ] && echo "  [info] $*" || true; }
+
+  [ "$json" -eq 0 ] && echo "== telegram-proxy-mcp doctor ($ENDPOINT) =="
+
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    c_nginx=true; say_ok "nginx service is active"
+  else
+    say_fail "nginx service is NOT active"
+    if [ "$fix" -eq 1 ]; then
+      nginx -t >/dev/null 2>&1 && systemctl restart nginx && c_nginx=true && problems=$((problems-1)) && say_ok "Fixed: restarted nginx"
+    fi
+  fi
+
+  if nginx -t >/dev/null 2>&1; then
+    c_conf=true; say_ok "nginx -t syntax valid"
+  else
+    say_fail "nginx -t failed"
+  fi
+
+  if ss -tlnp 2>/dev/null | grep -qE "[:.]$PORT\b"; then
+    c_port=true; say_ok "Port $PORT is listening"
+  else
+    say_fail "Port $PORT is NOT listening"
+  fi
+
+  local p443
+  p443="$(ss -tlnp 2>/dev/null | grep -E '[:.]443\b' | awk '{print $6}' | head -n1 || true)"
+  if [ -n "$p443" ]; then
+    c_443="$p443"
+    say_info "Port 443 listener untouched: $p443"
+  fi
+
+  if [ -f "$SSL_DIR/fullchain.pem" ] && openssl x509 -checkend 86400 -noout -in "$SSL_DIR/fullchain.pem" >/dev/null 2>&1; then
+    c_tls=true
+    say_ok "TLS certificate valid until $(openssl x509 -enddate -noout -in "$SSL_DIR/fullchain.pem" | cut -d= -f2)"
+  else
+    say_fail "TLS certificate missing or expiring within 24h"
+  fi
+
+  local restart_pol
+  restart_pol="$(systemctl show -p Restart --value nginx 2>/dev/null || echo no)"
+  if [ "$restart_pol" = "on-failure" ] || [ "$restart_pol" = "always" ]; then
+    c_systemd=true; say_ok "systemd Restart=$restart_pol"
+  else
+    say_fail "systemd Restart policy missing ($restart_pol)"
+    if [ "$fix" -eq 1 ]; then
+      mkdir -p /etc/systemd/system/nginx.service.d
+      printf "[Service]\nRestart=on-failure\nRestartSec=5s\n" > "$SYSTEMD_DROPIN_FILE"
+      systemctl daemon-reload
+      c_systemd=true; problems=$((problems-1)); say_ok "Fixed: added systemd Restart=on-failure"
+    fi
+  fi
+
+  if grep -rqE '/bot[0-9]+:[A-Za-z0-9_-]+' /var/log/nginx/ 2>/dev/null; then
+    c_leaks=false
+    say_fail "Bot token pattern found in /var/log/nginx/"
+    if [ "$fix" -eq 1 ]; then
+      for f in /var/log/nginx/access.log* /var/log/nginx/error.log*; do
+        [ -f "$f" ] || continue
+        if [[ "$f" != *.gz ]] && grep -qE '/bot[0-9]+:[A-Za-z0-9_-]+' "$f" 2>/dev/null; then
+          grep -vE '/bot[0-9]+:[A-Za-z0-9_-]+' "$f" > "${f}.clean" || true
+          chown www-data:adm "${f}.clean" 2>/dev/null || true
+          chmod 0640 "${f}.clean" 2>/dev/null || true
+          mv "${f}.clean" "$f"
+        fi
+      done
+      systemctl reload nginx >/dev/null 2>&1 || true
+      c_leaks=true; problems=$((problems-1)); say_ok "Fixed: scrubbed leaked token lines from nginx logs"
+    fi
+  else
+    say_ok "Zero bot token leaks in /var/log/nginx/"
+  fi
+
+  if curl -sk -m 5 "https://127.0.0.1:${PORT}/health" | grep -q '"status":"ok"'; then
+    c_health=true; say_ok "Local /health responds 200 OK"
+  else
+    say_fail "Local /health failed"
+  fi
+
+  if curl -sk -m 10 "https://127.0.0.1:${PORT}/bot123456:TEST/getMe" | grep -q '"error_code":401'; then
+    c_tg=true; say_ok "Upstream api.telegram.org reachable via proxy"
+  else
+    say_fail "Upstream api.telegram.org unreachable via proxy"
+  fi
+
+  if [ "$json" -eq 1 ]; then
+    printf '{"status":"%s","problems":%d,"endpoint":"%s","checks":{"nginx_active":%s,"nginx_test":%s,"port_listening":%s,"port_443_untouched":"%s","tls_valid":%s,"systemd_restart":%s,"zero_token_leaks":%s,"health_ok":%s,"telegram_reachable":%s}}\n' \
+      "$([ "$problems" -eq 0 ] && echo ok || echo fail)" "$problems" "$(json_escape "$ENDPOINT")" \
+      "$c_nginx" "$c_conf" "$c_port" "$(json_escape "$c_443")" "$c_tls" "$c_systemd" "$c_leaks" "$c_health" "$c_tg"
+  else
+    echo ""
+    if [ "$problems" -eq 0 ]; then
+      echo "Result: ALL CHECKS PASSED (0 problems)."
+    else
+      echo "Result: $problems problem(s) found."
+    fi
+  fi
+  [ "$problems" -eq 0 ]
+}
+
+cmd_cert_export() {
+  load_cfg
+  cat "$SSL_DIR/fullchain.pem"
+}
+
+cmd_set_upstream() {
+  load_cfg
+  local url="${1:-}"
+  [ -n "$url" ] || { echo "Usage: tg-proxy set-upstream <HTTPS_URL>" >&2; exit 1; }
+  exec bash -c "curl -fsSL https://raw.githubusercontent.com/se00o/telegram-proxy-mcp/main/install.sh | bash -s -- --mode '$MODE' $([ "$MODE" = "domain" ] && echo "--domain '$DOMAIN'" || echo "--ip '$PUBLIC_IP'") --port '$PORT' --webhook-upstream '$url' --non-interactive"
+}
+
+read_token_safe() {
+  local tok="${TELEGRAM_BOT_TOKEN:-}"
+  if [ -z "$tok" ] && [ -r /dev/tty ]; then
+    printf "Enter TELEGRAM_BOT_TOKEN (input hidden): " >/dev/tty
+    IFS= read -rs tok </dev/tty
+    echo "" >/dev/tty
+  fi
+  [ -n "$tok" ] || { echo "Error: set TELEGRAM_BOT_TOKEN env var" >&2; exit 1; }
+  printf '%s' "$tok"
+}
+
+cmd_webhook_info() {
+  load_cfg
+  local tok
+  tok="$(read_token_safe)"
+  curl -sk -m 15 "https://127.0.0.1:${PORT}/bot${tok}/getWebhookInfo"
+  echo ""
+}
+
+cmd_webhook_set() {
+  load_cfg
+  local url="${ENDPOINT}/webhook" secret="" drop_pending=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --url) url="${2:-}"; shift 2 ;;
+      --secret) secret="${2:-}"; shift 2 ;;
+      --drop-pending) drop_pending="true"; shift ;;
+      *) echo "Unknown arg: $1" >&2; exit 1 ;;
+    esac
+  done
+  local tok
+  tok="$(read_token_safe)"
+  local args=(-sk -m 15 -F "url=${url}")
+  [ -n "$secret" ] && args+=(-F "secret_token=${secret}")
+  [ -n "$drop_pending" ] && args+=(-F "drop_pending_updates=true")
+  if [ "$MODE" = "ip" ]; then
+    # Telegram requires uploading the public certificate for self-signed IP webhooks
+    args+=(-F "certificate=@${SSL_DIR}/fullchain.pem")
+  fi
+  curl "${args[@]}" "https://127.0.0.1:${PORT}/bot${tok}/setWebhook"
+  echo ""
+}
+
+cmd_webhook_delete() {
+  load_cfg
+  local tok
+  tok="$(read_token_safe)"
+  curl -sk -m 15 -X POST "https://127.0.0.1:${PORT}/bot${tok}/deleteWebhook"
+  echo ""
+}
+
+cmd_uninstall() {
+  load_cfg
+  rm -f "$NGINX_CONF" "$SYSTEMD_DROPIN_FILE"
+  rm -rf /etc/tg-proxy /var/www/tg-proxy-acme "$SSL_DIR"
+  systemctl daemon-reload
+  if nginx -t >/dev/null 2>&1; then
+    systemctl reload nginx >/dev/null 2>&1 || true
+  fi
+  rm -f /usr/local/bin/tg-proxy
+  echo "telegram-proxy-mcp uninstalled cleanly (port 443 services untouched)."
+}
+
+case "${1:-help}" in
+  status) shift; cmd_status "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  cert-export) shift; cmd_cert_export "$@" ;;
+  set-upstream) shift; cmd_set_upstream "$@" ;;
+  webhook-info) shift; cmd_webhook_info "$@" ;;
+  webhook-set) shift; cmd_webhook_set "$@" ;;
+  webhook-delete) shift; cmd_webhook_delete "$@" ;;
+  uninstall) shift; cmd_uninstall "$@" ;;
+  *)
+    cat <<'EOF'
+Usage: tg-proxy <command> [options]
+
+Commands:
+  status [--json]                     Show proxy configuration and TLS status
+  doctor [--fix] [--json]             Run 9-point health & security audit
+  cert-export                         Print public PEM certificate to stdout
+  set-upstream <URL>                  Update incoming /webhook target URL
+  webhook-info                        Query Telegram getWebhookInfo (uses TELEGRAM_BOT_TOKEN env)
+  webhook-set [--url U] [--secret S] [--drop-pending]
+                                      Register webhook (auto-uploads self-signed cert in IP mode)
+  webhook-delete                      Remove Telegram webhook
+  uninstall                           Remove proxy config without touching port 443 services
+EOF
+    ;;
+esac

@@ -1,0 +1,38 @@
+{
+  "name": "telegram-proxy-mcp",
+  "version": "1.0.0",
+  "description": "One-command Telegram Bot API & Webhook reverse proxy (:8443, VLESS-safe, Domain or Raw IP) with AI Agent Mode & zero-dependency MCP server",
+  "type": "module",
+  "bin": {
+    "telegram-proxy-mcp": "./mcp/index.mjs"
+  },
+  "files": [
+    "mcp/",
+    "scripts/",
+    "install.sh",
+    "SKILL.md",
+    "AGENTS.md",
+    "README.md",
+    "README.ru.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "telegram",
+    "telegram-bot-api",
+    "reverse-proxy",
+    "nginx",
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "vless",
+    "webhook"
+  ],
+  "author": "se00o",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/se00o/telegram-proxy-mcp.git"
+  }
+}
